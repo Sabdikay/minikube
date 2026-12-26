@@ -19,8 +19,29 @@ jobs:
           uname -m
           sysctl kern.hv_support || true
           sudo -n true
-          brew install colima docker
-          command -v kubectl || brew install kubernetes-cli
+          mkdir -p "$HOME/tools/bin"
+          cd "$HOME/tools"
+          export PATH="$PWD/bin:$PATH"
+          echo "$PWD/bin" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 https://github.com/lima-vm/lima/releases/download/v2.3.2/lima-2.3.2-Darwin-x86_64.tar.gz -o lima.tgz
+          echo 'ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f  lima.tgz' | shasum -a 256 -c -
+          tar xzf lima.tgz
+          curl -fsSL --retry 3 https://github.com/abiosoft/colima/releases/download/v0.10.3/colima-Darwin-x86_64 -o bin/colima
+          echo '3082737fe8a98afda11cba7d9a20b6e56fe80c6153464beda04bec630758770b  bin/colima' | shasum -a 256 -c -
+          chmod +x bin/colima
+          curl -fsSL --retry 3 https://download.docker.com/mac/static/stable/x86_64/docker-28.5.1.tgz -o docker.tgz
+          tar xzf docker.tgz
+          cp docker/docker bin/docker
+          if ! command -v kubectl; then
+            base=https://dl.k8s.io/release/v1.35.0/bin/darwin/amd64
+            curl -fsSL --retry 3 "$base/kubectl" -o bin/kubectl
+            echo "$(curl -fsSL --retry 3 "$base/kubectl.sha256")  bin/kubectl" | shasum -a 256 -c -
+            chmod +x bin/kubectl
+          fi
+          kubectl version --client
+          limactl --version
+          colima version
+          docker --version
           colima start --cpu 3 --memory 6 --disk 25 --vm-type vz --runtime docker
           docker context use colima
           docker version
@@ -48,9 +69,11 @@ jobs:
             grep 'Request served by app-' response
           }
           routes() {
-            check -H 'Host: traefik.example' "http://127.0.0.1:$1/" &&
-            check "http://127.0.0.1:$1/app" &&
-            check -H 'Host: traefik.example' "https://127.0.0.1:$2/"
+            local rc=0
+            check -H 'Host: traefik.example' "http://127.0.0.1:$1/" || rc=1
+            check "http://127.0.0.1:$1/app" || rc=1
+            check -H 'Host: traefik.example' "https://127.0.0.1:$2/" || rc=1
+            return "$rc"
           }
           kubectl -n kube-system port-forward --address=127.0.0.1 svc/traefik 18080:80 18443:443 >forward.log 2>&1 &
           pf=$!
@@ -63,7 +86,7 @@ jobs:
           listeners() { sudo -n lsof -nP -iTCP:80 -iTCP:443 -iTCP:8080 -sTCP:LISTEN || true; }
           echo 'Before tunnel'
           listeners
-          ./minikube tunnel --bind-address=127.0.0.1 --v=2 >tunnel.log 2>&1 &
+          ./minikube tunnel --bind-address=127.0.0.1 --alsologtostderr --v=3 >tunnel.log 2>&1 &
           tun=$!
           trap 'kill -INT "$tun" 2>/dev/null || true' EXIT
           sleep 10
@@ -71,7 +94,10 @@ jobs:
           listeners
           if routes 80 443; then echo 'Tunnel requests passed'; else echo 'Tunnel requests failed'; fail=1; fi
           curl --noproxy '*' --max-time 5 -sS -o /dev/null -w 'Dashboard HTTP %{http_code}\n' http://127.0.0.1:8080/dashboard/ || true
-          grep -Ei 'Starting tunnel|privileged ports|permission|forwarding|bind|listen|address already in use|error' tunnel.log || true
+          grep -Ei 'Starting tunnel|sudo permission|privileged ports|permission|forwarding|bind|listen|address already in use|error' tunnel.log || true
+          for service in app traefik; do
+            grep -F "Starting tunnel for service $service" tunnel.log || fail=1
+          done
           if grep -Eiq 'address already in use|cannot listen|bind failed|could not request local forwarding|permission denied' tunnel.log; then
             echo 'Port forwarding conflict or permission error'
             fail=1
