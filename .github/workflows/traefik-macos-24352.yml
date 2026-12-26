@@ -1,0 +1,84 @@
+name: Traefik macOS check
+on:
+  push:
+    branches: [test/traefik-macos-24352]
+    paths: [.github/workflows/traefik-macos-24352.yml]
+permissions: {}
+jobs:
+  test:
+    if: github.repository == 'Sabdikay/minikube'
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Start Docker in Colima
+        run: |
+          sw_vers
+          uname -m
+          sysctl kern.hv_support || true
+          sudo -n true
+          brew install colima docker
+          command -v kubectl || brew install kubernetes-cli
+          colima start --cpu 3 --memory 6 --disk 25 --vm-type vz --runtime docker
+          docker context use colima
+          docker version
+      - name: Start minikube and deploy the two examples from the PR
+        run: |
+          curl -fsSL --retry 3 https://github.com/kubernetes/minikube/releases/download/v1.39.0/minikube-darwin-amd64 -o minikube
+          echo '12247c653b6f1b58ac7bb634f6d1e31a1d33f7c63a6f99cbdaef160de15d2175  minikube' | shasum -a 256 -c -
+          chmod +x ./minikube
+          ./minikube start --driver=docker --cpus=2 --memory=3400mb
+          ./minikube addons enable traefik
+          kubectl -n kube-system wait pod -l app.kubernetes.io/name=traefik --for=condition=Ready --timeout=200s
+          kubectl -n kube-system get svc traefik
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/Sabdikay/minikube/1cae8b853b4348df2042b4863e0b1e517850904a/site/content/en/docs/handbook/addons/traefik.md -o example.md
+          echo '4f198406fc3b58fe57adcffed76f298b1868eea4505cd6caa7128981ae47e1ea  example.md' | shasum -a 256 -c -
+          sed -n '100,138p' example.md | kubectl apply -f -
+          kubectl -n traefik-example rollout status deployment/app --timeout=180s
+          sed -n '166,192p' example.md | kubectl apply -f -
+          kubectl -n traefik-example get ingress
+          curl --noproxy '*' -sS --max-time 5 -H 'Host: traefik.example' "http://$(./minikube ip)" || true
+      - name: Compare service forwarding and minikube tunnel
+        run: |
+          set -u
+          check() {
+            curl --noproxy '*' -kfsS --max-time 5 --retry 4 --retry-all-errors --retry-delay 2 "$@" -o response || return 1
+            grep 'Request served by app-' response
+          }
+          routes() {
+            check -H 'Host: traefik.example' "http://127.0.0.1:$1/" &&
+            check "http://127.0.0.1:$1/app" &&
+            check -H 'Host: traefik.example' "https://127.0.0.1:$2/"
+          }
+          kubectl -n kube-system port-forward --address=127.0.0.1 svc/traefik 18080:80 18443:443 >forward.log 2>&1 &
+          pf=$!
+          sleep 3
+          fail=0
+          if routes 18080 18443; then echo 'Service forwarding passed'; else echo 'Service forwarding failed'; fail=1; fi
+          kill "$pf" || true
+          wait "$pf" || true
+          cat forward.log
+          listeners() { sudo -n lsof -nP -iTCP:80 -iTCP:443 -iTCP:8080 -sTCP:LISTEN || true; }
+          echo 'Before tunnel'
+          listeners
+          ./minikube tunnel --bind-address=127.0.0.1 --v=2 >tunnel.log 2>&1 &
+          tun=$!
+          trap 'kill -INT "$tun" 2>/dev/null || true' EXIT
+          sleep 10
+          echo 'With tunnel'
+          listeners
+          if routes 80 443; then echo 'Tunnel requests passed'; else echo 'Tunnel requests failed'; fail=1; fi
+          curl --noproxy '*' --max-time 5 -sS -o /dev/null -w 'Dashboard HTTP %{http_code}\n' http://127.0.0.1:8080/dashboard/ || true
+          grep -Ei 'Starting tunnel|privileged ports|permission|forwarding|bind|listen|address already in use|error' tunnel.log || true
+          if grep -Eiq 'address already in use|cannot listen|bind failed|could not request local forwarding|permission denied' tunnel.log; then
+            echo 'Port forwarding conflict or permission error'
+            fail=1
+          fi
+          exit "$fail"
+      - name: Clean up the temporary runner
+        if: always()
+        run: |
+          if [[ -x ./minikube ]]; then ./minikube delete || true; fi
+          if command -v colima; then colima stop || true; fi
