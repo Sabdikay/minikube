@@ -42,7 +42,7 @@ jobs:
           limactl --version
           colima version
           docker --version
-          colima start --cpu 3 --memory 6 --disk 25 --vm-type vz --runtime docker
+          colima start --cpu 4 --memory 7 --disk 25 --vm-type vz --runtime docker
           docker context use colima
           docker version
       - name: Start minikube with the Docker driver
@@ -50,10 +50,22 @@ jobs:
           curl -fsSL --retry 3 https://github.com/kubernetes/minikube/releases/download/v1.39.0/minikube-darwin-amd64 -o minikube
           echo '12247c653b6f1b58ac7bb634f6d1e31a1d33f7c63a6f99cbdaef160de15d2175  minikube' | shasum -a 256 -c -
           chmod +x ./minikube
-          ./minikube start --driver=docker --cpus=2 --memory=3400mb
+          sysctl hw.ncpu hw.memsize
+          start_cluster() {
+            ./minikube start --driver=docker --cpus=3 --memory=4600mb --wait-timeout=12m
+          }
+          if ! start_cluster; then
+            docker exec minikube crictl ps -a || true
+            sleep 30
+            start_cluster
+          fi
+          kubectl get nodes
       - name: Enable and verify Traefik
         run: |
-          ./minikube addons enable traefik || { kubectl -n kube-system get pods; kubectl -n kube-system get svc traefik; }
+          if ! ./minikube addons enable traefik; then
+            kubectl -n kube-system get pods
+            kubectl -n kube-system get svc traefik || ./minikube addons enable traefik
+          fi
           kubectl -n kube-system wait pod -l app.kubernetes.io/name=traefik --for=condition=Ready --timeout=600s
           kubectl -n kube-system get svc traefik
       - name: Deploy the two examples from the PR
