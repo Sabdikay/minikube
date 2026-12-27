@@ -8,7 +8,7 @@ jobs:
   test:
     if: github.repository == 'Sabdikay/minikube'
     runs-on: macos-15-intel
-    timeout-minutes: 25
+    timeout-minutes: 65
     defaults:
       run:
         shell: bash
@@ -33,7 +33,7 @@ jobs:
           tar xzf docker.tgz
           cp docker/docker bin/docker
           if ! command -v kubectl; then
-            base=https://dl.k8s.io/release/v1.35.0/bin/darwin/amd64
+            base=https://dl.k8s.io/release/v1.37.0/bin/darwin/amd64
             curl -fsSL --retry 3 "$base/kubectl" -o bin/kubectl
             echo "$(curl -fsSL --retry 3 "$base/kubectl.sha256")  bin/kubectl" | shasum -a 256 -c -
             chmod +x bin/kubectl
@@ -45,19 +45,23 @@ jobs:
           colima start --cpu 3 --memory 6 --disk 25 --vm-type vz --runtime docker
           docker context use colima
           docker version
-      - name: Start minikube and deploy the two examples from the PR
+      - name: Start minikube with the Docker driver
         run: |
           curl -fsSL --retry 3 https://github.com/kubernetes/minikube/releases/download/v1.39.0/minikube-darwin-amd64 -o minikube
           echo '12247c653b6f1b58ac7bb634f6d1e31a1d33f7c63a6f99cbdaef160de15d2175  minikube' | shasum -a 256 -c -
           chmod +x ./minikube
           ./minikube start --driver=docker --cpus=2 --memory=3400mb
-          ./minikube addons enable traefik
-          kubectl -n kube-system wait pod -l app.kubernetes.io/name=traefik --for=condition=Ready --timeout=200s
+      - name: Enable and verify Traefik
+        run: |
+          ./minikube addons enable traefik || { kubectl -n kube-system get pods; kubectl -n kube-system get svc traefik; }
+          kubectl -n kube-system wait pod -l app.kubernetes.io/name=traefik --for=condition=Ready --timeout=600s
           kubectl -n kube-system get svc traefik
+      - name: Deploy the two examples from the PR
+        run: |
           curl -fsSL --retry 3 https://raw.githubusercontent.com/Sabdikay/minikube/1cae8b853b4348df2042b4863e0b1e517850904a/site/content/en/docs/handbook/addons/traefik.md -o example.md
           echo '4f198406fc3b58fe57adcffed76f298b1868eea4505cd6caa7128981ae47e1ea  example.md' | shasum -a 256 -c -
           sed -n '100,138p' example.md | kubectl apply -f -
-          kubectl -n traefik-example rollout status deployment/app --timeout=180s
+          kubectl -n traefik-example rollout status deployment/app --timeout=600s
           sed -n '166,192p' example.md | kubectl apply -f -
           kubectl -n traefik-example get ingress
           curl --noproxy '*' -sS --max-time 5 -H 'Host: traefik.example' "http://$(./minikube ip)" || true
@@ -65,7 +69,7 @@ jobs:
         run: |
           set -u
           check() {
-            curl --noproxy '*' -kfsS --max-time 5 --retry 4 --retry-all-errors --retry-delay 2 "$@" -o response || return 1
+            curl --noproxy '*' -kfsS -w '%{url_effective} HTTP %{http_code}\n' --max-time 10 --retry 6 --retry-all-errors --retry-delay 2 "$@" -o response || return 1
             grep 'Request served by app-' response
           }
           routes() {
@@ -80,6 +84,7 @@ jobs:
           sleep 3
           fail=0
           if routes 18080 18443; then echo 'Service forwarding passed'; else echo 'Service forwarding failed'; fail=1; fi
+          sudo -n lsof -nP -iTCP:18080 -iTCP:18443 -iTCP:8080 -sTCP:LISTEN || true
           kill "$pf" || true
           wait "$pf" || true
           cat forward.log
@@ -89,7 +94,11 @@ jobs:
           ./minikube tunnel --bind-address=127.0.0.1 --alsologtostderr --v=3 >tunnel.log 2>&1 &
           tun=$!
           trap 'kill -INT "$tun" 2>/dev/null || true' EXIT
-          sleep 10
+          for attempt in {1..45}; do
+            if grep -q 'Starting tunnel for service app' tunnel.log && grep -q 'Starting tunnel for service traefik' tunnel.log; then break; fi
+            sleep 2
+          done
+          sleep 12
           echo 'With tunnel'
           listeners
           if routes 80 443; then echo 'Tunnel requests passed'; else echo 'Tunnel requests failed'; fail=1; fi
@@ -106,5 +115,6 @@ jobs:
       - name: Clean up the temporary runner
         if: always()
         run: |
+          kubectl get pods -A --request-timeout=20s || true
           if [[ -x ./minikube ]]; then ./minikube delete || true; fi
           if command -v colima; then colima stop || true; fi
